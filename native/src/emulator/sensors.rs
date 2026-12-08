@@ -1,8 +1,15 @@
-use jni::objects::{JClass, JObject, JString, JValue};
+use jni::objects::{JClass, JObject};
 use jni::sys::jboolean;
 use jni::JNIEnv;
 
 use crate::common::system;
+
+fn is_suspicious_sensor_name(name: Option<&str>) -> bool {
+    match name {
+        Some(sensor_name) => sensor_name.to_lowercase().contains("goldfish"),
+        None => false,
+    }
+}
 
 // areSensorsFromEmulator
 #[no_mangle]
@@ -11,45 +18,29 @@ pub unsafe extern "C" fn Java_com_securevale_rasp_android_emulator_checks_Sensor
     _class: JClass,
     context: JObject<'a>,
 ) -> jboolean {
-    let sensor_manager_obj = system::get_system_service(&mut env, context, "sensor").unwrap();
+    let suspicious = system::sensor_names(&mut env, context)
+        .into_iter()
+        .any(|name| is_suspicious_sensor_name(Some(&name)));
 
-    let sensor_list = JObject::try_from(
-        env.call_method(
-            sensor_manager_obj,
-            "getSensorList",
-            "(I)Ljava/util/List;",
-            &[JValue::Int(-1)],
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    u8::from(suspicious)
+}
 
-    let sensor_list = env.get_list(&sensor_list).unwrap();
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let mut iterator = sensor_list.iter(&mut env).unwrap();
+    #[test]
+    fn sensor_name_none_is_not_suspicious() {
+        assert!(!is_suspicious_sensor_name(None));
+    }
 
-    let result = loop {
-        match iterator.next(&mut env) {
-            Ok(sensor) => match sensor {
-                Some(sensor) => {
-                    let name_field = JObject::try_from(
-                        env.call_method(sensor, "getName", "()Ljava/lang/String;", &[])
-                            .unwrap(),
-                    )
-                    .unwrap();
+    #[test]
+    fn sensor_name_goldfish_is_suspicious() {
+        assert!(is_suspicious_sensor_name(Some("Goldfish 3-axis Accelerometer")));
+    }
 
-                    let name_string = &JString::from(name_field);
-                    let name = env.get_string(name_string).unwrap();
-
-                    if name.to_str().unwrap().to_lowercase().contains("goldfish") {
-                        break true;
-                    }
-                }
-                None => break false,
-            },
-            Err(_) => break false,
-        }
-    };
-
-    u8::from(result)
+    #[test]
+    fn sensor_name_real_hardware_is_not_suspicious() {
+        assert!(!is_suspicious_sensor_name(Some("LSM6DSO Accelerometer")));
+    }
 }

@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use crate::common::util;
 use jni::errors::Error;
-use jni::objects::{JObject, JString, JValue};
+use jni::objects::{JObject, JValue};
 use jni::JNIEnv;
 use once_cell::sync::Lazy;
 
@@ -32,10 +32,10 @@ static FAILED_ATTEMPTS_MAP: Lazy<Mutex<HashMap<String, PropertiesAccessStatus>>>
 pub fn get_prop(env: &mut JNIEnv, property_name: &String) -> String {
     if let Some(property) = FAILED_ATTEMPTS_MAP
         .lock()
-        .unwrap()
-        .get(&property_name.clone())
+        .unwrap_or_else(|e| e.into_inner())
+        .get(property_name)
     {
-        if (property.tried_with_process_out) && property.value.is_some() {
+        if property.tried_with_process_out && property.value.is_some() {
             return flatten_result(property.value.to_owned());
         } else if property.tried_with_process_out && property.value.is_none() {
             return "".to_string();
@@ -52,80 +52,82 @@ fn flatten_result(result: Option<String>) -> String {
 }
 
 fn try_with_system_out(env: &mut JNIEnv, property_name: &String) -> Option<String> {
-    let runtime_clz = env.find_class("java/lang/Runtime").unwrap();
+    let result = try_with_system_out_inner(env, property_name);
+    util::ignore_error(env);
+    result
+}
+
+fn try_with_system_out_inner(env: &mut JNIEnv, property_name: &String) -> Option<String> {
+    let runtime_clz = env.find_class("java/lang/Runtime").ok()?;
 
     let runtime_obj = JObject::try_from(
         env.call_static_method(runtime_clz, "getRuntime", "()Ljava/lang/Runtime;", &[])
-            .unwrap(),
+            .ok()?,
     )
-    .unwrap();
-
-    let exec = env.call_method(
-        runtime_obj,
-        "exec",
-        "(Ljava/lang/String;)Ljava/lang/Process;",
-        &[JValue::Object(&JObject::from(
-            env.new_string(format!("{} {} {}", "getprop", property_name, ""))
-                .unwrap(),
-        ))],
-    );
-
-    if exec.is_err() {
-        return util::ignore_error_with_default(env, || None::<String>);
+    .ok()?;
+    if runtime_obj.is_null() {
+        return None;
     }
 
-    let process_obj = JObject::try_from(exec.unwrap()).unwrap();
+    let cmd = env.new_string(format!("getprop {property_name}")).ok()?;
+    let process_obj = JObject::try_from(
+        env.call_method(
+            runtime_obj,
+            "exec",
+            "(Ljava/lang/String;)Ljava/lang/Process;",
+            &[JValue::Object(&JObject::from(cmd))],
+        )
+        .ok()?,
+    )
+    .ok()?;
+    if process_obj.is_null() {
+        return None;
+    }
 
-    // 1
-    let buff_reader_clz = env.find_class("java/io/BufferedReader").unwrap();
-
-    // 2
-    let input_stream_reader_clz = env.find_class("java/io/InputStreamReader").unwrap();
+    let buff_reader_clz = env.find_class("java/io/BufferedReader").ok()?;
+    let input_stream_reader_clz = env.find_class("java/io/InputStreamReader").ok()?;
 
     let input_stream_obj = JObject::try_from(
         env.call_method(
-            process_obj,
+            &process_obj,
             "getInputStream",
             "()Ljava/io/InputStream;",
             &[],
         )
-        .unwrap(),
+        .ok()?,
     )
-    .unwrap();
+    .ok()?;
+    if input_stream_obj.is_null() {
+        let _ = env.call_method(&process_obj, "destroy", "()V", &[]);
+        return None;
+    }
 
-    let args = &[JValue::Object(&input_stream_obj)];
-
-    let input_stream_reader_obj = &env
-        .new_object(&input_stream_reader_clz, "(Ljava/io/InputStream;)V", args)
-        .unwrap();
+    let input_stream_reader_obj = env
+        .new_object(
+            &input_stream_reader_clz,
+            "(Ljava/io/InputStream;)V",
+            &[JValue::Object(&input_stream_obj)],
+        )
+        .ok()?;
 
     let reader = env
         .new_object(
             &buff_reader_clz,
             "(Ljava/io/Reader;)V",
-            &[JValue::Object(input_stream_reader_obj)],
+            &[JValue::Object(&input_stream_reader_obj)],
         )
-        .unwrap();
+        .ok()?;
 
-    let line = env.call_method(reader, "readLine", "()Ljava/lang/String;", &[]);
+    let line = env
+        .call_method(&reader, "readLine", "()Ljava/lang/String;", &[])
+        .ok()?;
+    let property = JObject::try_from(line).ok()?;
+    let raw_value = util::jstring_to_option_string(env, property);
 
-    if line.is_err() {
-        return util::ignore_error_with_default(env, || None::<String>);
-    }
+    let _ = env.call_method(&reader, "close", "()V", &[]);
+    let _ = env.call_method(&process_obj, "destroy", "()V", &[]);
 
-    let property = JObject::try_from(line.unwrap()).unwrap();
-
-    let result: String = env
-        .get_string(&JString::from(property))
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-
-    let result = match !result.is_empty() {
-        true => Some(result),
-        false => None,
-    };
+    let result = raw_value.filter(|s| !s.is_empty());
 
     update_attempts_map(property_name.clone(), true, false, &result);
 
@@ -133,14 +135,17 @@ fn try_with_system_out(env: &mut JNIEnv, property_name: &String) -> Option<Strin
 }
 
 fn update_attempts_map(key: String, process: bool, reflection: bool, result: &Option<String>) {
-    FAILED_ATTEMPTS_MAP.lock().unwrap().insert(
-        key,
-        PropertiesAccessStatus {
-            tried_with_reflection: reflection,
-            tried_with_process_out: process,
-            value: result.clone(),
-        },
-    );
+    FAILED_ATTEMPTS_MAP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            key,
+            PropertiesAccessStatus {
+                tried_with_reflection: reflection,
+                tried_with_process_out: process,
+                value: result.clone(),
+            },
+        );
 }
 
 pub fn get_system_service<'a>(
@@ -160,4 +165,69 @@ pub fn get_system_service<'a>(
         &[JValue::Object(&JObject::from(service_name_jstr))],
     )?;
     JObject::try_from(system_service)
+}
+
+pub fn sensor_names<'a>(env: &mut JNIEnv<'a>, context: JObject<'a>) -> Vec<String> {
+    let names = sensor_names_inner(env, context).unwrap_or_default();
+    util::ignore_error(env);
+    names
+}
+
+fn sensor_names_inner<'a>(env: &mut JNIEnv<'a>, context: JObject<'a>) -> Option<Vec<String>> {
+    if context.is_null() {
+        return Some(Vec::new());
+    }
+
+    let sensor_manager_obj = get_system_service(env, context, "sensor").ok()?;
+    if sensor_manager_obj.is_null() {
+        return Some(Vec::new());
+    }
+
+    let sensor_list_obj = JObject::try_from(
+        env.call_method(
+            &sensor_manager_obj,
+            "getSensorList",
+            "(I)Ljava/util/List;",
+            &[JValue::Int(-1)],
+        )
+        .ok()?,
+    )
+    .ok()?;
+    if sensor_list_obj.is_null() {
+        return Some(Vec::new());
+    }
+
+    let sensor_list = env.get_list(&sensor_list_obj).ok()?;
+    let mut iterator = sensor_list.iter(env).ok()?;
+    let mut names = Vec::new();
+
+    loop {
+        enum Step {
+            Next(Option<String>),
+            Done,
+        }
+
+        let step = env.with_local_frame(16, |env| -> Result<Step, Error> {
+            match iterator.next(env)? {
+                Some(sensor) => {
+                    if sensor.is_null() {
+                        return Ok(Step::Next(None));
+                    }
+                    let name_val =
+                        env.call_method(&sensor, "getName", "()Ljava/lang/String;", &[])?;
+                    let name_obj = JObject::try_from(name_val)?;
+                    Ok(Step::Next(util::jstring_to_option_string(env, name_obj)))
+                }
+                None => Ok(Step::Done),
+            }
+        });
+
+        match step {
+            Ok(Step::Next(Some(name))) => names.push(name),
+            Ok(Step::Next(None)) => {}
+            Ok(Step::Done) | Err(_) => break,
+        }
+    }
+
+    Some(names)
 }

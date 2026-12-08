@@ -1,4 +1,4 @@
-use jni::objects::{JClass, JObject, JString};
+use jni::objects::{JClass, JObject};
 use jni::sys::jboolean;
 use jni::JNIEnv;
 
@@ -13,25 +13,9 @@ fn is_suspicious_radio_version(radio_version: Option<&str>) -> bool {
 
 fn is_suspicious_operator_name(operator_name: Option<&str>) -> bool {
     match operator_name {
-        Some(name) => name.to_lowercase() == "android",
+        Some(name) => name.eq_ignore_ascii_case("android"),
         None => false,
     }
-}
-
-fn jstring_to_option_string(env: &mut JNIEnv, obj: JObject) -> Option<String> {
-    if obj.is_null() {
-        return None;
-    }
-
-    let jstr = JString::from(obj);
-    let result = match env.get_string(&jstr) {
-        Ok(java_str) => java_str.to_str().ok().map(str::to_owned),
-        Err(_) => None,
-    };
-    if result.is_none() {
-        util::ignore_error(env);
-    }
-    result
 }
 
 // isRadioVersionSuspicious
@@ -54,7 +38,7 @@ pub unsafe extern "C" fn Java_com_securevale_rasp_android_emulator_checks_Device
         return util::ignore_error_with_default(&mut env, || u8::from(false));
     };
 
-    let radio_version = jstring_to_option_string(&mut env, radio_obj);
+    let radio_version = util::jstring_to_option_string(&mut env, radio_obj);
     u8::from(is_suspicious_radio_version(radio_version.as_deref()))
 }
 
@@ -90,7 +74,7 @@ pub unsafe extern "C" fn Java_com_securevale_rasp_android_emulator_checks_Device
         return util::ignore_error_with_default(&mut env, || u8::from(false));
     };
 
-    let operator_name = jstring_to_option_string(&mut env, operator_obj);
+    let operator_name = util::jstring_to_option_string(&mut env, operator_obj);
     u8::from(is_suspicious_operator_name(operator_name.as_deref()))
 }
 
