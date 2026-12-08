@@ -148,15 +148,16 @@ pub fn get_system_service<'a>(
     context: JObject<'a>,
     service_name: &str,
 ) -> Result<JObject<'a>, Error> {
-    let system_service = env
-        .call_method(
-            context,
-            "getSystemService",
-            "(Ljava/lang/String;)Ljava/lang/Object;",
-            &[JValue::Object(&JObject::from(
-                env.new_string(service_name).unwrap(),
-            ))],
-        )
-        .unwrap();
+    if context.is_null() {
+        return Ok(JObject::null());
+    }
+
+    let service_name_jstr = env.new_string(service_name)?;
+    let system_service = env.call_method(
+        context,
+        "getSystemService",
+        "(Ljava/lang/String;)Ljava/lang/Object;",
+        &[JValue::Object(&JObject::from(service_name_jstr))],
+    )?;
     JObject::try_from(system_service)
 }

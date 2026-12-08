@@ -7,7 +7,7 @@ pub fn throw_java(env: &mut JNIEnv, message: &str) {
 }
 
 pub fn ignore_error(env: &mut JNIEnv) {
-    if env.exception_check().unwrap() {
+    if env.exception_check().unwrap_or(false) {
         let _ = env.exception_clear();
     }
 }
