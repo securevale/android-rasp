@@ -1,12 +1,12 @@
 #![allow(non_snake_case)]
 
-use jni::objects::{JClass, JObject, JString, JValue};
+use jni::objects::{JClass, JObject};
 use jni::sys::jstring;
 use jni::JNIEnv;
 
 use crate::common::build::get_build_config_value;
 use crate::common::property::emulator_properties_found;
-use crate::{common::build, common::files, common::system};
+use crate::{common::build, common::files, common::system, common::util};
 
 // TODO add info about root
 #[no_mangle]
@@ -84,45 +84,17 @@ pub unsafe extern "C" fn Java_com_securevale_rasp_android_util_DeviceInfoKt_sens
     _class: JClass,
     context: JObject<'a>,
 ) -> jstring {
-    let sensor_manager_obj = system::get_system_service(&mut env, context, "sensor").unwrap();
-
-    let sensor_list = JObject::try_from(
-        env.call_method(
-            sensor_manager_obj,
-            "getSensorList",
-            "(I)Ljava/util/List;",
-            &[JValue::Int(-1)],
-        )
-        .unwrap(),
-    )
-    .unwrap();
-
-    let sensor_list = env.get_list(&sensor_list).unwrap();
-
-    let mut iterator = sensor_list.iter(&mut env).unwrap();
-
     let mut result = String::new();
-
-    while let Ok(sensor) = iterator.next(&mut env) {
-        match sensor {
-            Some(sensor) => {
-                let name_field = JObject::try_from(
-                    env.call_method(sensor, "getName", "()Ljava/lang/String;", &[])
-                        .unwrap(),
-                )
-                .unwrap();
-
-                let name_string = &JString::from(name_field);
-                let name = env.get_string(name_string).unwrap();
-
-                result.push('\n');
-                result.push_str(name.to_str().unwrap());
-            }
-            None => break,
-        }
+    for name in system::sensor_names(&mut env, context) {
+        result.push('\n');
+        result.push_str(&name);
     }
 
-    env.new_string(result)
-        .expect("Unable to collect device sensors.")
-        .into_raw()
+    match env.new_string(result) {
+        Ok(jstr) => jstr.into_raw(),
+        Err(_) => {
+            util::ignore_error(&mut env);
+            JObject::null().into_raw()
+        }
+    }
 }
